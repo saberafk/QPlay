@@ -23,6 +23,12 @@ enum class DmsdpChannel {
 
     /** 麦克风数据 TCP：手机连车机在麦克风 SETUP 的 200 里给的 server_port；车机发、手机收。 */
     MIC,
+
+    /** 虚拟 Modem 扬声器数据 TCP：通话下行（手机 → 车机），手机连车机的监听端口。 */
+    VIRMODEM_SPEAKER,
+
+    /** 虚拟 Modem 麦克风数据 TCP：通话上行（车机 → 手机），手机连车机的监听端口。 */
+    VIRMODEM_MIC,
 }
 
 /** 保活方式：由手机在加密选择请求里最终决定。 */
@@ -105,6 +111,42 @@ sealed class DmsdpAction : DmsdpOutput {
     object CloseMicTransport : DmsdpAction() {
         override fun toString() = "CloseMicTransport"
     }
+
+    /**
+     * 为虚拟 Modem 的扬声器数据会话开一个 TCP 监听（通话下行，手机连进来推流）。开好后调
+     * [DmsdpSession.virtualModemSpeakersReady]（本类随即发 SETUP），开不了调
+     * [DmsdpSession.virtualModemSpeakersFailed]。手机连上的连接是 [DmsdpChannel.VIRMODEM_SPEAKER]。
+     */
+    object OpenVirtualModemSpeakers : DmsdpAction() {
+        override fun toString() = "OpenVirtualModemSpeakers"
+    }
+
+    /** 关掉虚拟 Modem 扬声器的监听和连接。 */
+    object CloseVirtualModemSpeakers : DmsdpAction() {
+        override fun toString() = "CloseVirtualModemSpeakers"
+    }
+
+    /**
+     * 为虚拟 Modem 的麦克风数据会话开一个 TCP 监听（通话上行，车机往上写声音）。开好后调
+     * [DmsdpSession.virtualModemMicReady]（本类随即回 SETUP 的 200），开不了调
+     * [DmsdpSession.virtualModemMicFailed]。手机连上的连接是 [DmsdpChannel.VIRMODEM_MIC]。
+     */
+    object OpenVirtualModemMic : DmsdpAction() {
+        override fun toString() = "OpenVirtualModemMic"
+    }
+
+    /** 关掉虚拟 Modem 麦克风的监听和连接。 */
+    object CloseVirtualModemMic : DmsdpAction() {
+        override fun toString() = "CloseVirtualModemMic"
+    }
+
+    /**
+     * 经虚拟 Modem 麦克风的 UDP socket 往 [host]:[port] 发一个数据报（通话上行，已是完整的线上字节）。
+     * 端口是手机在 SETUP 的 `client_port` 里给的。
+     */
+    class SendVirtualModemMic(val host: String, val port: Int, val bytes: ByteArray) : DmsdpAction() {
+        override fun toString() = "SendVirtualModemMic($host:$port, ${bytes.size} 字节)"
+    }
 }
 
 /** 协议事件。toString 不输出设备标识、JSON 正文或文件内容。 */
@@ -130,7 +172,24 @@ sealed class DmsdpEvent : DmsdpOutput {
      * （例如数据会话的 `SET_PARAMETER`）、手机的响应，以及格式不符合保活/时间同步要求的同名请求。
      */
     class UnhandledControlMessage(val message: DmsdpMessage) : DmsdpEvent() {
-        override fun toString() = "UnhandledControlMessage(${message.startLine})"
+        /**
+         * 带上全部头部和正文摘要：鸿蒙 4.2 在音频 SETUP 后不回 200 时，很可能回了一条我们没认出来的
+         * 消息（错误应答、CSeq 对不上的应答）。只写首行的话，日志里看不出它到底回了什么。
+         */
+        override fun toString(): String {
+            val head = message.headers.joinToString("；") { "${it.first}: ${it.second.take(MAX_VALUE_CHARS)}" }
+            val body = if (message.bodySize == 0) {
+                ""
+            } else {
+                "；正文 ${message.bodySize} 字节：${String(message.body, Charsets.ISO_8859_1).take(MAX_BODY_CHARS)}"
+            }
+            return "UnhandledControlMessage(${message.startLine}；$head$body)"
+        }
+
+        private companion object {
+            const val MAX_VALUE_CHARS = 120
+            const val MAX_BODY_CHARS = 160
+        }
     }
 
     /**
@@ -213,6 +272,14 @@ sealed class DmsdpEvent : DmsdpOutput {
     }
 
     /**
+     * 已应答手机的虚拟调制解调器能力询问（设备消息 module 1 / type 523）：[reply] 是发出去的那段 JSON。
+     * 手机据此决定通话音频留在自己身上还是交给车机，见 [VirtualModemMessages]。
+     */
+    class VirtualModemCapabilityAnswered(val reply: ByteArray) : DmsdpEvent() {
+        override fun toString() = "VirtualModemCapabilityAnswered(${reply.size} 字节：${String(reply, Charsets.UTF_8)})"
+    }
+
+    /**
      * 本层不处理的设备消息（module/type 组合），原样交出，没有应答。例如镜像相关的 module 1 / type 546，
      * 以及没开文件分享时的 module 1 / type 17。要回复时用 [DmsdpSession.sendDeviceData]。
      */
@@ -261,6 +328,21 @@ sealed class DmsdpEvent : DmsdpOutput {
     /** 音频部分的诊断（例如音频回调抛了异常），不影响设备会话。 */
     class AudioNote(val message: String) : DmsdpEvent() {
         override fun toString() = "AudioNote($message)"
+    }
+
+    /** 手机触发了虚拟 Modem 的通话音频数据会话（[serviceType] 9 是麦克风、10 是扬声器）。 */
+    class VirtualModemSessionRequested(val dataSessionId: String, val serviceType: String) : DmsdpEvent() {
+        override fun toString() = "VirtualModemSessionRequested($dataSessionId, serviceType=$serviceType)"
+    }
+
+    /** 虚拟 Modem 的通话音频数据会话已建立（手机连上了数据端口）。 */
+    class VirtualModemSessionEstablished(val dataSessionId: String, val serviceType: String) : DmsdpEvent() {
+        override fun toString() = "VirtualModemSessionEstablished($dataSessionId, serviceType=$serviceType)"
+    }
+
+    /** 虚拟 Modem 的通话音频数据会话已拆除（[reason] 是一句话原因）。 */
+    class VirtualModemSessionTornDown(val dataSessionId: String, val reason: String) : DmsdpEvent() {
+        override fun toString() = "VirtualModemSessionTornDown($dataSessionId, $reason)"
     }
 
     // ---------- 文件分享 ----------

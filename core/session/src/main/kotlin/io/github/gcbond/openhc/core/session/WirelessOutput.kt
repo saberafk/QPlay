@@ -61,7 +61,7 @@ sealed class WirelessAction : WirelessOutput {
 
     /** 把 [bytes] 原样写到 RFCOMM 连接 [id]（已是完整的线上字节）。写失败调 `onIoError`。 */
     /**
-     * 车机主动连手机的 RFCOMM 服务（车机主动回连，不加密）。[rfcommChannel] 不为 null 时按这个通道号直连
+     * 车机主动连手机的 RFCOMM 服务（车机主动回连）。[rfcommChannel] 不为 null 时按这个通道号直连
      * （手机在应答里给的）；平台拿不到按通道号直连的接口时，按 [uuid] 查手机的 SDP 记录再连。为 null 时按 [uuid] 查 SDP。
      * 连上交 [WirelessReceiverSession.onConnected]，连不上交 [WirelessReceiverSession.onIoError]；
      * 之后的收发、关闭和监听接受的连接一样（[RfcommWrite]、[RfcommClose]）。
@@ -72,8 +72,17 @@ sealed class WirelessAction : WirelessOutput {
         val address: String,
         val uuid: UUID,
         val rfcommChannel: Int?,
+        /**
+         * 要不要加密链路。默认不加密：实车（安卓 5.1 车机）上手机接受的就是不加密链路。
+         *
+         * 有的手机只认加密链路，不加密时有两种表现：`connect()` 直接被拒
+         * （`read failed, socket might closed or timeout`），或者连得上但一个字节不回、握手超时。
+         * 所以车机主动回连这两种情况都会改用加密链路再连一次（只试一次）。
+         */
+        val secure: Boolean = false,
     ) : WirelessAction() {
-        override fun toString() = "ConnectRfcomm(${channel.label}, ${rfcommChannel?.let { "通道 $it" } ?: "按 SDP"}，地址不显示)"
+        override fun toString() =
+            "ConnectRfcomm(${channel.label}, ${rfcommChannel?.let { "通道 $it" } ?: "按 SDP"}${if (secure) "，加密链路" else ""}，地址不显示)"
     }
 
     class RfcommWrite(override val id: Int, val bytes: ByteArray) : WirelessAction() {
@@ -166,6 +175,14 @@ sealed class WirelessEvent : WirelessOutput {
      */
     class ReconnectAwaitingPhone(val status: Int) : WirelessEvent() {
         override fun toString() = "ReconnectAwaitingPhone(状态=$status)"
+    }
+
+    /**
+     * 按记住的 RFCOMM 通道号连不上手机（手机端 App 重启过、通道号变了），这次会话已经改按 SDP 重连。
+     * 调用方应把这台手机记住的通道号清掉，下次重新记。
+     */
+    class RememberedChannelStale(val address: String, val channel: Int) : WirelessEvent() {
+        override fun toString() = "RememberedChannelStale(通道 $channel 已失效)"
     }
 
     class Ended(val reason: WirelessEndReason) : WirelessEvent() {

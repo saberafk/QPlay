@@ -56,7 +56,7 @@ class DmsdpMessage(
         fun parse(payload: ByteArray): DmsdpMessage {
             val (headerEnd, bodyStart) = headerEnd(payload)
             for (i in 0 until headerEnd) {
-                if (payload[i] < 0) throw MalformedMessageException("控制消息头部含非 ASCII 字节")
+                if (payload[i] < 0) throw MalformedMessageException("控制消息头部含非 ASCII 字节（原文：${excerpt(payload)}）")
             }
             val lines = String(payload, 0, headerEnd, Charsets.US_ASCII).split('\n').map { it.removeSuffix("\r") }
             val headers = ArrayList<Pair<String, String>>(lines.size - 1)
@@ -64,7 +64,9 @@ class DmsdpMessage(
                 val line = lines[k]
                 if (line.isEmpty()) continue
                 val colon = line.indexOf(':')
-                if (colon < 0) throw MalformedMessageException("控制消息头部第 $k 行缺少冒号")
+                if (colon < 0) {
+                    throw MalformedMessageException("控制消息头部第 $k 行缺少冒号（原文：${excerpt(payload)}）")
+                }
                 headers += line.substring(0, colon).trimControl() to line.substring(colon + 1).trimControl()
             }
             return DmsdpMessage(lines[0], headers, payload.copyOfRange(bodyStart, payload.size))
@@ -82,7 +84,21 @@ class DmsdpMessage(
                 val end = if (payload.size >= 2 && payload[payload.size - 2] == CR) payload.size - 2 else payload.size - 1
                 return end to payload.size
             }
-            throw MalformedMessageException("控制消息缺少头部结束的空行")
+            throw MalformedMessageException("控制消息缺少头部结束的空行（原文：${excerpt(payload)}）")
+        }
+
+        /** 出错提示里附上原文：只留可打印 ASCII，控制字符写成点，超长截断。对着手机实际发的内容定位。 */
+        private fun excerpt(payload: ByteArray): String {
+            val out = StringBuilder()
+            for (b in payload) {
+                if (out.length >= 120) {
+                    out.append("...")
+                    break
+                }
+                val v = b.toInt() and 0xFF
+                out.append(if (v in 0x20..0x7E) v.toChar() else '.')
+            }
+            return if (out.isEmpty()) "空" else out.toString()
         }
 
         /**

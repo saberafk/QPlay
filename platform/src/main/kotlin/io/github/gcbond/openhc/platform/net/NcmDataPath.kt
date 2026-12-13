@@ -26,6 +26,24 @@ interface NtbPort {
     fun send(buffer: ByteArray, length: Int, timeoutMs: Int): Boolean
 }
 
+/**
+ * 能说清「上一次读为什么失败」的 [NtbPort]（可选）。
+ *
+ * `bulkTransfer` 失败只回 -1，超时和设备没了长得一样；实现方在这里留一句人话，数据面把它写进诊断日志。
+ */
+interface NtbPortError {
+    /** 上一次读失败的原因；没有失败时为 null。 */
+    val lastError: String?
+
+    /**
+     * 把 USB 接口重新抢回来。链路还在、但接口被别的进程抢走时（车机上装了系统级投屏应用时会这样）调用。
+     *
+     * 返回 true 表示已经重新拿到接口，可以接着收发；false 表示抢不回来（设备没了、或被更强势的进程占着）。
+     * 默认返回 false：不能自愈的实现就照旧当链路断了。
+     */
+    fun reclaim(): Boolean = false
+}
+
 /** TUN 那一头：一次读写一个 IP 包。 */
 interface PacketTunnel {
     /**
@@ -78,6 +96,12 @@ class NcmDataPath(
         /** 手机在找别的车机地址：多半是它按另一条 carInfo（例如车机自带的投屏应用发的）在找车机。 */
         ARP_FOR_OTHER_ADDRESS,
         FIRST_MALFORMED_NTB,
+
+        /** 第一次 USB 读失败（bulk-IN 拿不到数据）；[Listener.onMilestone] 的 detail 里带原因。 */
+        FIRST_USB_READ_ERROR,
+
+        /** USB 接口被别的进程抢走后重新抢回来了（车机上常是系统级投屏应用在抢）。 */
+        USB_INTERFACE_RECLAIMED,
     }
 
     interface Listener {
@@ -118,7 +142,12 @@ class NcmDataPath(
         val droppedToPhone: Long,
         val usbReceiveErrors: Long,
         val usbSendFailures: Long,
-    )
+    ) {
+        companion object {
+            /** 全零快照（用户态协议栈模式没有数据面计数）。 */
+            val EMPTY = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+    }
 
     private val running = AtomicBoolean(false)
     private val started = AtomicBoolean(false)

@@ -120,6 +120,19 @@ sealed class SessionAction : SessionOutput {
     class SendDatagram(override val id: Int, val bytes: ByteArray) : SessionAction() {
         override fun toString() = "SendDatagram($id, ${bytes.size} 字节)"
     }
+
+    /**
+     * 经没 connect 的 UDP socket [id] 往 [host]:[port] 发一个数据报（通话上行：socket 是 bind 出来的监听口，
+     * 目标地址由手机的 SETUP 给出，逐包指定）。移植自 LinkeZhang/OpenHC 0.3.7，用户态协议栈执行器同样实现它。
+     */
+    class SendDatagramTo(
+        override val id: Int,
+        val host: String,
+        val port: Int,
+        val bytes: ByteArray,
+    ) : SessionAction() {
+        override fun toString() = "SendDatagramTo($id, $host:$port, ${bytes.size} 字节)"
+    }
 }
 
 /** 手机选定的投屏参数。实际画面尺寸以码流里的 SPS 为准。 */

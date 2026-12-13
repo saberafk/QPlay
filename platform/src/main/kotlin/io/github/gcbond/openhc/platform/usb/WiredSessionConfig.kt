@@ -19,6 +19,14 @@ import java.net.Inet4Address
 class WiredSessionConfig(
     carInfo: ByteArray,
     val carAddress: Inet4Address,
+    /**
+     * 用哪种方式给车机提供网络（移植自 LinkeZhang/OpenHC 0.3.4，2026-12-13）。
+     *
+     * - [NetworkMode.VPN_TUN]（默认）：建一块 TUN 网卡，走内核协议栈。需要 VPN 授权。
+     * - [NetworkMode.USER_STACK]：不碰内核，自己实现 TCP 直接收发 USB 帧。
+     *   不需要任何特权，用于没有可用 VPN 或 VPN 被别的应用占用的情况。
+     */
+    val networkMode: NetworkMode = NetworkMode.VPN_TUN,
     val prefixLength: Int = DEFAULT_PREFIX_LENGTH,
     val carInfoRequest: UsbControlRequest = UsbControlRequest.CAR_INFO,
     val timeouts: WiredTimeouts = WiredTimeouts(),
@@ -26,6 +34,15 @@ class WiredSessionConfig(
     val vpnConfigureIntent: PendingIntent? = null,
     carMac: ByteArray? = null,
 ) {
+    /** 网络实现方式。 */
+    enum class NetworkMode {
+        /** 建 TUN 网卡，走内核协议栈（需要 VPN 授权）。 */
+        VPN_TUN,
+
+        /** 用户态协议栈，直接收发 USB 网卡帧（不需要任何特权）。 */
+        USER_STACK,
+    }
+
     /** 副本，调用方之后改原数组不影响会话。 */
     val carInfo: ByteArray = carInfo.copyOf()
     val carMac: ByteArray = (carMac ?: EthernetEndpoint.DEFAULT_CAR_MAC).copyOf()

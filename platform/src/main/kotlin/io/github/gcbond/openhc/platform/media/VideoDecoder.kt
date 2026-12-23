@@ -141,8 +141,11 @@ class VideoDecoder @JvmOverloads constructor(
         /**
          * 卡死判断（毫秒）：送进去的帧这么久不出帧，或者有帧要送、解码器这么久一个输入缓冲都不给。
          * 帧不会因为等输入缓冲被丢，关键帧（包括刚建好解码器后的第一帧）最多等这么久。
+         *
+         * 默认 8 秒（对齐首帧链路基线）：恩智浦 i.MX8 硬解建码/首帧出画约需 4 秒，
+         * 原来 3 秒会在首帧还没出来时就把解码器拆掉重建，形成震荡。
          */
-        val stallTimeoutMs: Long = 3000,
+        val stallTimeoutMs: Long = 8000,
         /** 缓存（见类注释）最多存多少字节。 */
         val cacheMaxBytes: Int = 16 * 1024 * 1024,
         /** 缓存最多存多少个访问单元。 */
@@ -237,6 +240,10 @@ class VideoDecoder @JvmOverloads constructor(
     private var installedAtMs = 0L
     private var firstInputSeen = false
     private var freshFedByCodec = 0
+
+    // 首帧硬重置预算（解码线程）：卡死重建最多 3 次；解码器正常出过新鲜帧后清零。
+    private var stallResetAttempts = 0
+    private var stallBudgetLogged = false
 
     // ---------------------------------------------------------------- 送帧线程独占
 
@@ -421,6 +428,8 @@ class VideoDecoder @JvmOverloads constructor(
             params.clear()
             sawBSlice = false
             maxInputSize = 0
+            stallResetAttempts = 0
+            stallBudgetLogged = false
         }
     }
 
@@ -995,6 +1004,24 @@ class VideoDecoder @JvmOverloads constructor(
         Log.i(TAG, "新解码器从关键帧起补送缓存：先重放 $frames 帧（只上屏最后一帧），再接着送 ${cache.pendingEntries} 个条目里剩下的")
     }
 
+    /**
+     * 卡死硬重置：首帧/出画阶段最多 3 次，用完不再拆解码器，避免在恩智浦 i.MX 等慢硬解上
+     * 每 8 秒重建一次形成震荡；之后靠手机按协商 GOP 发来的关键帧重新起步。
+     */
+    private fun hardResetStalledLocked() {
+        if (stallResetAttempts >= HARD_RESET_LIMIT) {
+            if (!stallBudgetLogged) {
+                stallBudgetLogged = true
+                Log.w(TAG, "卡死硬重置预算已用完（$HARD_RESET_LIMIT 次），保持当前解码器等待下一个关键帧，不再重建")
+            }
+            return
+        }
+        stallResetAttempts++
+        stallBudgetLogged = false
+        Log.w(TAG, "执行卡死硬重置（$stallResetAttempts/$HARD_RESET_LIMIT）")
+        teardownLocked(ResyncReason.DECODER_STALLED)
+    }
+
     private fun requireSyncLocked(reason: ResyncReason?) {
         if (!waitingForSync) {
             waitingForSync = true
@@ -1115,6 +1142,9 @@ class VideoDecoder @JvmOverloads constructor(
             when (kind) {
                 ReplayTracker.FRESH -> {
                     if (visible) freshFramesShown++
+                    // 解码器真的出画了：首帧硬重置预算清零，之后的新卡死重新给 3 次机会。
+                    stallResetAttempts = 0
+                    stallBudgetLogged = false
                     // 用手机时间戳对照时算不出入队到出帧的时间，延迟记为无效值（统计里不计入）。
                     val latencyUs =
                         if (options.useStreamTimestamps) -1L else System.nanoTime() / 1000 - info.presentationTimeUs
@@ -1174,11 +1204,11 @@ class VideoDecoder @JvmOverloads constructor(
                 when (DecoderTiming.stall(now, inputs, waitStart, inputWaitMs, options.stallTimeoutMs)) {
                     DecoderTiming.Stall.NO_OUTPUT -> {
                         Log.w(TAG, "解码器收了 $inputs 帧、${now - waitStart}ms 没有出帧，判为卡死")
-                        teardownLocked(ResyncReason.DECODER_STALLED)
+                        hardResetStalledLocked()
                     }
                     DecoderTiming.Stall.NO_INPUT -> {
                         Log.w(TAG, "${cache.pendingEntries} 帧在等输入缓冲，解码器 ${inputWaitMs}ms 一个都没给，判为卡死")
-                        teardownLocked(ResyncReason.DECODER_STALLED)
+                        hardResetStalledLocked()
                     }
                     DecoderTiming.Stall.NONE -> Unit
                 }
@@ -1239,6 +1269,9 @@ class VideoDecoder @JvmOverloads constructor(
         const val MAX_INPUT_SIZE = 16 * 1024 * 1024
 
         const val PLACEHOLDER_IMAGES = 2
+
+        /** 卡死硬重置预算（按解码器正常出过新鲜帧清零）。 */
+        const val HARD_RESET_LIMIT = 3
 
         /** 每个新解码器头几帧打一行「到达后等了多久才送进去」。 */
         const val LOG_FIRST_FEEDS = 3

@@ -4175,6 +4175,12 @@ public class IccoaManager {
      * 默认 **开**——iCAR03 实测可用（用户验证）；车机解码吃力可关（仅重启后生效）。
      */
     private boolean castHevc() {
+        // 恩智浦 i.MX 等只支持 H.264 硬解的车机：硬件能力优先于历史偏好，强制 H.264。
+        // CarLink 的 HEVC 会交给 SDK 内部 VideoPlayerV2 建 video/hevc 解码器，建不起来就是黑屏。
+        if (VideoCodecCapability.isH264Only(appCtx)) {
+            log("投屏视频编码 = H.264（本机无可用 HEVC 硬解，强制 H.264）");
+            return false;
+        }
         boolean defHevc = com.qplay.app.DeviceProfiles.resolve(appCtx).getCastHevcDefault();
         boolean hevc = defHevc;
         try {

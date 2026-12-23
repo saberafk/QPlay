@@ -14,7 +14,9 @@ object CodecPicker {
     /** 厂商硬件解码器名字前缀。 */
     private val VENDOR_MARKS = arrayOf(
         "qti", "qcom", "exynos", "mtk", "mediatek", "hisi", "kirin",
-        "amlogic", "nvidia", "intel", "mali", "samsung", "oplus"
+        "amlogic", "nvidia", "intel", "mali", "samsung", "oplus",
+        // 恩智浦 i.MX VPU（如 OMX.NXP.vpu.decoder.avc / c2.nxp.vpu.*）
+        "nxp", "fsl", "imx", "vpu"
     )
 
     @Volatile
@@ -72,6 +74,14 @@ object CodecPicker {
         return s
     }
 
+    /** API 29 以下没有 isSoftwareOnly：按 AOSP/FFmpeg 软解命名约定判断。 */
+    private fun isSoftwareName(name: String?): Boolean {
+        val lower = name?.lowercase(Locale.ROOT) ?: return true
+        return lower.startsWith("omx.google.") || lower.startsWith("c2.android.") ||
+            lower.startsWith("omx.ffmpeg.") || lower.startsWith("omx.pv.") ||
+            lower.contains(".sw.") || lower.contains("software")
+    }
+
     @JvmStatic
     fun isCodec2(name: String?): Boolean =
         name != null && (name.startsWith("c2.") || name.contains(".c2."))
@@ -93,9 +103,11 @@ object CodecPicker {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in list.codecInfos) {
                 if (!info.isEncoder && supports(info)) {
-                    val hw = info.isHardwareAccelerated
-                    val sw = info.isSoftwareOnly
                     val n = info.name
+                    // API 29 以下没有 isHardwareAccelerated/isSoftwareOnly/isAlias，按命名约定判断。
+                    val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    val hw = if (modern) info.isHardwareAccelerated else !isSoftwareName(n)
+                    val sw = if (modern) info.isSoftwareOnly else isSoftwareName(n)
                     out.add(Cand(n, hw, sw, isCodec2(n), score(hw, sw, n)))
                 }
             }
@@ -111,7 +123,7 @@ object CodecPicker {
             val types = info.supportedTypes ?: return false
             for (t in types) {
                 if (MIME.equals(t, ignoreCase = true)) {
-                    return !info.isAlias
+                    return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !info.isAlias
                 }
             }
         } catch (ignored: Throwable) {

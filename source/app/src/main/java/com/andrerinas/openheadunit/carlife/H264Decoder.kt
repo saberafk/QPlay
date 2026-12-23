@@ -35,6 +35,13 @@ class H264Decoder(private val listener: Listener?) {
          */
         fun onStall(restarts: Int, why: String) {
         }
+
+        /**
+         * 首帧未到时的无损催帧节拍（每 1.5s 一次，可无限重复）。
+         * CarLife 协议本身没有请求关键帧的控制消息，默认空实现；需要时由上层接上重发请求或提示。
+         */
+        fun onKeyFrameNeeded(reason: String) {
+        }
     }
 
     private val queue = ArrayDeque<ByteArray>()
@@ -308,17 +315,20 @@ class H264Decoder(private val listener: Listener?) {
             if (queue.size >= MAX_QUEUE) {
                 // 队列满则整段丢弃并关闸等 IDR：绝不丢单帧（P 图是后续参考，丢一张就花到下一个 IDR）。
                 val n = queue.size
-                // 这一帧自己要是在队列里，也会一起没掉（除非它本身就是关键帧）
-                val lost = if (AvcStream.startsWithIdr(au)) n else n + 1
+                val isIdr = AvcStream.startsWithIdr(au)
                 queue.clear()
                 needKey = true
-                dropped += lost
+                dropped += if (isIdr) n else n + 1
                 if (backlogLogs++ < 5) {
                     CpLog.w("DEC", "Backlog full (" + n + " frames waiting): dropped the rest of this GOP "
                             + "and waiting for the next IDR - single P-frames must never be dropped "
                             + "(resync " + (resyncs + 1) + ", dropped " + dropped + " so far)")
                 }
                 resyncs++
+                // 非 IDR 的当前帧也属于旧 GOP，不能再塞回刚清空的队列（否则重建后的解码器仍会吃到无参考 P 帧）。
+                if (!isIdr) {
+                    return
+                }
             }
             queue.addLast(au)
             arrival.signalAll()
@@ -332,8 +342,22 @@ class H264Decoder(private val listener: Listener?) {
         var lastInputAt = now()
         var restarts = 0L
         var openFails = 0
+        var keyFrameAsked = false
+        var keyFrameAskedAt = 0L
+        var resetBudgetLogged = false
         try {
             while (running && my == gen) {
+                // 无损催帧：首帧还没出来就每 KEYFRAME_ASK_MS 无条件通知一次，不看帧流/预算/解码器是否存在。
+                val askAt = now()
+                if (!shown && (!keyFrameAsked || askAt - keyFrameAskedAt >= KEYFRAME_ASK_MS)) {
+                    keyFrameAsked = true
+                    keyFrameAskedAt = askAt
+                    try {
+                        listener?.onKeyFrameNeeded("waiting for first frame")
+                    } catch (e: Throwable) {
+                        CpLog.w("DEC", "onKeyFrameNeeded listener failed: $e")
+                    }
+                }
                 if (c == null) {
                     // 连续重建退成几秒一次，免得耗尽硬解实例池。
                     val pause = openPauseUntil - now()
@@ -417,6 +441,7 @@ class H264Decoder(private val listener: Listener?) {
                         CpLog.i("DEC", "Rendering again (restarted " + restarts + " times)")
                         restarts = 0
                     }
+                    resetBudgetLogged = false
                 }
                 val st = now()
                 if (st - statsAt >= 5000) {
@@ -433,26 +458,31 @@ class H264Decoder(private val listener: Listener?) {
                     statsRendered = rendered
                     statsArrivals = arrivals
                 }
-                // 看门狗：喂了帧却 STALL_MS 没出画 → 重建。
-                // 用 lastFedAt 而非入队时间判：等关键帧时丢 P 帧不算「在喂」，否则反复重建，和等 IDR 打架。
-                if (stallWatch && fed > 0 && t - lastOutAt > STALL_MS && t - lastFedAt < 400) {
-                    restarts++
-                    this.restarts = restarts
-                    val why = "${t - lastOutAt}ms without a single frame (fed $fed, " +
-                            "rendered $rendered, dropped $dropped)"
-                    if (restarts <= 3 || restarts % 10 == 0L) {
-                        CpLog.w("DEC", "Decoder stalled: $why - recreating it")
-                    }
-                    releaseLocal(c)
-                    c = null
-                    lastOutAt = now()
-                    // 队列里多是无参考的 P 帧，清掉让重建后的解码器从新 IDR 起步。
-                    resetStream()
-                    if (restarts > 5) {
-                        openPauseUntil = now() + 3000
-                    }
-                    if (restarts >= 2) {
-                        notifyStall(restarts, why)
+                // 硬重置（重建）：仅在「本窗口有帧（最近还在送帧，含因输入缓冲满被闸门挡下的帧）+ 8 秒无输出 + 3 次预算」下执行。
+                // 用 lastInputAt 而不是 lastFedAt：硬解起播慢时输入缓冲全占着、submit 被挡下，仍是「有帧在推」需要到点硬重置；
+                // 手机画面静止不发帧时 lastInputAt 变旧，不误重建。
+                if (stallWatch && fed > 0 && t - lastOutAt > STALL_MS && t - lastInputAt < 400) {
+                    if (restarts >= HARD_RESET_LIMIT) {
+                        if (!resetBudgetLogged) {
+                            resetBudgetLogged = true
+                            CpLog.w("DEC", "First-frame hard-reset budget exhausted (" + HARD_RESET_LIMIT
+                                    + "), keeping the current decoder and waiting for a keyframe instead of thrashing")
+                        }
+                    } else {
+                        restarts++
+                        resetBudgetLogged = false
+                        this.restarts = restarts
+                        val why = "${t - lastOutAt}ms without a single frame (fed $fed, " +
+                                "rendered $rendered, dropped $dropped)"
+                        CpLog.w("DEC", "Decoder stalled: $why - recreating it ($restarts/$HARD_RESET_LIMIT)")
+                        releaseLocal(c)
+                        c = null
+                        lastOutAt = now()
+                        // 队列里多是无参考的 P 帧，清掉让重建后的解码器从新 IDR 起步。
+                        resetStream()
+                        if (restarts >= 2) {
+                            notifyStall(restarts, why)
+                        }
                     }
                 }
             }
@@ -810,9 +840,16 @@ class H264Decoder(private val listener: Listener?) {
         private const val RETRY_OPEN_MS = 700L
 
         /**
-         * 卡死判据：最近 400ms 还在喂帧，却已 STALL_MS 没有输出（流本身停了不该重建）。
+         * 硬重置判据：恩智浦 i.MX8 硬解首帧约 4 秒，8 秒内没有输出才允许重建一次；
+         * 且最近 400ms 还在喂帧（流停了不重建）。
          */
-        private const val STALL_MS = 1500L
+        private const val STALL_MS = 8000L
+
+        /** 首帧阶段最多硬重置 3 次；出画后预算清零。 */
+        private const val HARD_RESET_LIMIT = 3L
+
+        /** 首帧未到时的无损催帧节拍（毫秒）。 */
+        private const val KEYFRAME_ASK_MS = 1500L
 
         /** 单帧 PTS 步长 33ms（30fps；只要单调递增，不求音画同步）。 */
         private const val PTS_STEP_US = 33_333L

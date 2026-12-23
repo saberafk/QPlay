@@ -1,6 +1,8 @@
-# QPlay
+# QPlay · NXP i.MX H.264-only Fork
 
-[English](README.en.md) · [下载](https://github.com/deku772/QPlay/releases) · [问题反馈](https://github.com/deku772/QPlay/issues)
+[English](README.en.md) · [本 Fork](https://github.com/saberafk/QPlay) · [上游项目](https://github.com/deku772/QPlay) · [问题反馈](https://github.com/saberafk/QPlay/issues)
+
+> **Fork 说明**：本仓库由 [saberafk](https://github.com/saberafk) 基于 [deku772/QPlay](https://github.com/deku772/QPlay) Fork，面向 **恩智浦（NXP）i.MX 车机——仅支持 H.264 硬件解码器**，修复 CarLink / CarLife / HiCar / CarPlay 四条投屏协议的解码器建立、利用与堆帧问题。上游原有功能、协议与文档保持不变。
 
 **把手机投到车机大屏，车机上只装一个应用。**
 
@@ -8,7 +10,51 @@ QPlay 是一个运行在 **Android 车机端**的开源投屏接收器：把 Car
 
 - 许可证：AGPL-3.0
 - 车机要求：Android 6.0+ 完整可用；Android 5.x 可安装、BLE 发现可用（经 `__register_atfork` shim），但 ICCOA 握手受 SDK native 层限制（实测 Midrive M04 init 静默失败）；双 ABI（arm64-v8a / armeabi-v7a）
-- 当前版本：**0.9.2**（versionCode 141）
+- 当前版本：**0.9.5**（versionCode 144）
+
+---
+
+## 本 Fork 的改动：恩智浦 i.MX / H.264-only 首帧链路修复
+
+目标车机只提供 H.264 硬件解码器，i.MX8 首次硬解建码约需 4 秒。修复按「首帧链路稳定基线——四个死角方案」实现，核心原则：
+
+- **催帧（无损）**：每 **1.5 秒**无条件请求关键帧 / 刷新画面，不看当前有无帧、不看预算、不看解码器是否存在。
+- **硬重置（有风险）**：严格限定在「有帧 + 有 Surface + 有解码器 + 窗口到期 + 预算未用完」；首次窗口 **8 秒**，后续 **20 秒**，最多 **3 次**硬重置。
+- **重建带 CSD**：硬重置释放解码器后，等待下一个关键帧时用保存的 SPS/PPS 重新 `configure`，不依赖 `flush()` 保留参数集。
+- **杜绝误拆**：静止画面没有新帧、重复 SPS/PPS、输入背压、单帧超限都不再触发解码器重建，避免硬解建码慢导致的反复重建震荡。
+
+### 公共能力门禁
+
+- 新增 `VideoCodecCapability`：当设备为 NXP/i.MX、配置了 `forceH264Only`，或系统不支持 HEVC 解码时，统一判定为 H.264-only。
+- `DeviceProfile` 新增 `NXP_IMX` 档位，自动识别 `nxp / imx / i.mx / fsl / freescale` 等设备标识；即使手动切换了其他档位，`DeviceProfiles.isNxpHardware()` 仍强制按 NXP 能力处理。
+- `Settings` 在 H.264-only 设备上强制 `videoCodec = H.264`、`castHevc = false`；设置页与引导页只允许选择 H.264。
+- `IccoaManager.castHevc()` 在 H.264-only 设备上直接返回 `false`，CarLink SDK 通过 `UCarConfig.setSupportHevc(false)` 强制向手机协商 H.264。
+
+### 四协议解码器修复
+
+| 协议 | 修复内容 |
+|------|----------|
+| **CarPlay** | 新增 `FirstFrameWatchdog` 与 `KeyFrameRequester`：1.5s 无条件催关键帧；8s/20s 窗口、最多 3 次硬重置；去掉 250ms 帧龄 / 500ms 输入泵失败就重建的逻辑，改为保留解码器的 `softResync`；相同 SPS/PPS 重发不再解除看门狗；H.264 优先显式选择非软件、非 alias 的硬件 `MediaCodecInfo`；无 HEVC 硬解时拒绝 H.265。 |
+| **CarLife** | `H264Decoder` 卡死阈值 3s/1.5s 调整为 8s；硬重置最多 3 次，出帧后清零预算；仅在近期确实有帧送入时才判定卡死，静止画面不拆解码器；每 1.5s 调用 `onKeyFrameNeeded` 钩子；输入队列满清空后只重新入队 IDR；`CodecPicker` 提升 NXP 硬解优先级并兼容 API < 29。 |
+| **HiCar** | openhc `VideoDecoder` 的 `stallTimeoutMs` 调整到 8000ms；卡死硬重置最多 3 次，收到新鲜帧后清零预算；openhc 本身只枚举 H.264 `video/avc`；修复镜像版 openhc `RfcommClient.Events.onConnected()` 无参签名差异。 |
+| **CarLink（ICCOA）** | 通过 `setSupportHevc(false)` 强制协商 H.264，并在设置页禁用 H.265；`icar-sdk.dex` 为闭源 SDK，其内部解码器看门狗与帧队列未改动，仍依赖 QPlay 现有的空画面 Surface 重绑兜底。 |
+
+### 已知边界
+
+- CarLife、HiCar 协议没有「请求关键帧」控制消息，目前保留 `onKeyFrameNeeded` 钩子，关键帧仍依赖手机端周期 IDR。
+- CarLink 的 `VideoPlayerV2` / `VideoQueueManager` 位于闭源 `icar-sdk.dex` 中，无法直接修改其内部看门狗或队列；若实车确认手机仍下发 `video/hevc`，需要进一步对 dex 做字节码补丁。
+
+### 本 Fork 的构建与验证
+
+需要 **JDK 17**（`source/gradle/gradle-daemon-jvm.properties` 中 `toolchainVersion=17`；JDK 21 亦可）与 Android SDK：
+
+```bash
+cd source
+./gradlew assembleGithubDebug          # Debug APK，产物：source/app/build/outputs/apk/github/debug/
+./gradlew :app:testGithubDebugUnitTest --tests 'com.shilapi.xcertplay.media.FirstFrameWatchdogTest'
+```
+
+本次改动已通过 `:app:compileGithubDebugKotlin`、`FirstFrameWatchdogTest` 单测及 `:app:assembleGithubDebug` 完整打包验证。
 
 ---
 
@@ -148,7 +194,7 @@ QPlay 的目标是「一台 Android 6.0 以上的车机，装一个 APK 就能�
 
 ## 构建
 
-需要 JDK 21 与 Android SDK：
+需要 JDK 17（本仓库 daemon toolchain 钉为 17，JDK 21 亦可）与 Android SDK：
 
 ```bash
 cd source

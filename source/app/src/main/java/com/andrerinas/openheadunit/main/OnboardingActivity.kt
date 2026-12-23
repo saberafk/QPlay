@@ -16,7 +16,6 @@ import android.widget.ViewFlipper
 import com.andrerinas.openheadunit.App
 import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.app.BaseActivity
-import com.andrerinas.openheadunit.decoder.VideoDecoder
 import com.andrerinas.openheadunit.utils.AppPermissions
 import com.andrerinas.openheadunit.utils.AppThemeManager
 import com.andrerinas.openheadunit.utils.LocaleHelper
@@ -583,7 +582,7 @@ class OnboardingActivity : BaseActivity() {
 
     private fun detectedDisplayText(): String {
         val m = realMetrics()
-        val hevc = VideoDecoder.isHevcSupported()
+        val hevc = com.qplay.app.VideoCodecCapability.canUseHevc(this)
         val codec = if (hevc) "H.265" else "H.264"
         return getString(R.string.onb_display_detected, m.widthPixels, m.heightPixels, m.densityDpi, codec)
     }

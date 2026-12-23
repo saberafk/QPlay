@@ -358,7 +358,9 @@ private class VideoDecoder(
     private var submittedFrameLogged = false
     private var duplicateConfigLogged = false
     private val referenceChain = VideoReferenceChain()
-    private var lastKeyFrameRequestNs = 0L
+    private val watchdog = FirstFrameWatchdog()
+    private val keyFrameRequester = KeyFrameRequester()
+    private var watchdogBudgetLogged = false
     private val stats = VideoStats()
     private val thread = Thread(::run, "carplay-video").apply { isDaemon = true; start() }
 
@@ -396,24 +398,26 @@ private class VideoDecoder(
                     when (job) {
                         is VideoJob.Config -> configureDecoder(job)
                         is VideoJob.Frame -> {
-                            if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
-                                queue.discardFrames()
-                                recover("video backlog exceeded 250 ms")
-                            } else feed(job.nalus)
+                            feed(job.nalus)
+                            watchdog.onFrameArrived()
                         }
                         is VideoJob.SurfaceChanged -> changeSurface(job.surface)
-                        is VideoJob.Resync -> recover("video queue overflow")
+                        is VideoJob.Resync -> {
+                            softResync("video queue overflow")
+                            watchdog.onFrameArrived()
+                        }
                         null -> Unit
                     }
                     decoder?.let(::drainOutput)
                     stats.logIfDue()?.let(report)
-                    if (referenceChain.needsKeyFrame && lastConfig != null && outputSurface != null) requestKeyFrameIfDue()
+                    // 每轮都跑看门狗：静止画面下没有新帧到达时，也必须照常周期催关键帧。
+                    watchdogTick()
                 } catch (error: Exception) {
                     if (running) Log.e(TAG, "video decoder job failed: ${job?.javaClass?.simpleName}", error)
                     if (running) report("decoder error ${error.javaClass.simpleName}; waiting for keyframe")
                     releaseDecoder()
                     referenceChain.reset()
-                    requestKeyFrameIfDue()
+                    queue.discardFrames()
                 }
             }
         } catch (_: InterruptedException) {
@@ -423,25 +427,86 @@ private class VideoDecoder(
         }
     }
 
+    /**
+     * 催帧与硬重置解耦：
+     * - 首帧未出（或参考链已断）时每 1.5s 无条件请求关键帧，不看帧流/预算/解码器；
+     * - 只有收到过帧、解码器就绪、Surface 可见、窗口期满且预算未用完时才硬重置。
+     */
+    private fun watchdogTick() {
+        val now = System.nanoTime()
+        val wantKeyFrame = watchdog.armed && (!watchdog.firstFrameRendered || referenceChain.needsKeyFrame)
+        if (keyFrameRequester.shouldRequest(now, wantKeyFrame)) {
+            requestKeyFrame()
+        }
+        if (watchdog.shouldHardReset(now, decoder != null, outputSurface != null)) {
+            hardResetFirstFrame()
+        } else if (watchdog.budgetExhausted && !watchdogBudgetLogged) {
+            watchdogBudgetLogged = true
+            Log.w(TAG, "first-frame hard-reset budget exhausted; keep requesting keyframes, no more rebuilds")
+            report("first-frame watchdog budget exhausted; keep requesting keyframes")
+        }
+    }
+
+    private fun hardResetFirstFrame() {
+        val attempt = watchdog.hardResetAttempts + 1
+        watchdog.onHardReset(System.nanoTime())
+        stats.onRecovery()
+        Log.w(
+            TAG,
+            "first-frame watchdog hard reset $attempt/${FirstFrameWatchdog.HARD_RESET_LIMIT}: " +
+                "recreating decoder with codec-specific data; waiting for keyframe",
+        )
+        report("first-frame hard reset $attempt/${FirstFrameWatchdog.HARD_RESET_LIMIT}")
+        releaseDecoder()
+        referenceChain.reset()
+        queue.discardFrames()
+        keyFrameRequester.reset()
+    }
+
+    /** 无损重同步：不释放解码器，只丢到下一个关键帧，并让周期催帧把 IDR 要回来。 */
+    private fun softResync(reason: String) {
+        Log.w(TAG, "Video soft resync: $reason; keeping decoder, waiting for keyframe")
+        report("soft resync: $reason; waiting for keyframe")
+        referenceChain.reset()
+        queue.discardFrames()
+    }
+
     private fun configureDecoder(config: VideoJob.Config) {
         val previous = lastConfig
-        if (
-            decoder != null &&
-            previous?.codec == config.codec &&
+        val sameConfig = previous != null &&
+            previous.codec == config.codec &&
             previous.codecData.contentEquals(config.codecData)
-        ) {
+        if (decoder != null && sameConfig) {
+            // 相同 SPS/PPS 重发：只复用现有解码器，绝不动看门狗（否则会把等首帧的催帧/重置窗口清零）。
             if (!duplicateConfigLogged) {
                 duplicateConfigLogged = true
-                Log.i(TAG, "video decoder config unchanged; keeping existing decoder")
+                Log.i(TAG, "video decoder config unchanged; keeping decoder and watchdog armed")
             }
             return
         }
-        lastConfig = config
-        duplicateConfigLogged = false
+        if (!sameConfig) {
+            lastConfig = config
+            duplicateConfigLogged = false
+            watchdogBudgetLogged = false
+            watchdog.onNewSession(System.nanoTime())
+            keyFrameRequester.reset()
+        }
         releaseDecoder()
         referenceChain.reset()
-        val surface = outputSurface ?: return
+        val surface = outputSurface
+        if (surface == null) {
+            Log.i(TAG, "video decoder config stored; no surface yet, watchdog keeps requesting keyframes")
+            return
+        }
         val codec = config.codec
+        if (codec == VideoCodec.H265 && !preferSoftwareHevcDecoder &&
+            !com.qplay.app.VideoCodecCapability.isHevcHardwareSupported()
+        ) {
+            Log.e(TAG, "rejecting HEVC video: this device has no hardware HEVC decoder")
+            report("decoder rejected mime=video/hevc: no hardware HEVC decoder")
+            return
+        }
+        watchdog.onDecoderRecreated(System.nanoTime())
         val codecData = config.codecData
         val mime = if (codec == VideoCodec.H265) MediaFormat.MIMETYPE_VIDEO_HEVC
         else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -502,17 +567,33 @@ private class VideoDecoder(
                 }
             }
         }
+        // 优先显式按名字选硬件解码器：createDecoderByType 不保证挑到 VPU 硬解，老车机选到软解会黑屏/掉帧。
+        try {
+            val hardware = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !info.isAlias) &&
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) !info.isSoftwareOnly
+                    else !VideoCodecNames.isSoftware(info.name))
+            }
+            if (hardware != null) return MediaCodec.createByCodecName(hardware.name)
+        } catch (error: Exception) {
+            Log.w(TAG, "hardware decoder lookup failed mime=$mime; falling back to createDecoderByType", error)
+        }
         return MediaCodec.createDecoderByType(mime)
     }
 
     private fun changeSurface(surface: Surface?) {
         if (outputSurface === surface) return
+        val hadSurface = outputSurface != null
         outputSurface = surface
         if (surface == null) {
             releaseDecoder()
+            watchdog.onSurfaceLost()
             Log.i(TAG, "video decoder detached from surface")
             return
         }
+        if (!hadSurface) watchdog.onSurfaceAvailable(System.nanoTime())
         val codec = decoder
         if (codec != null) {
             try {
@@ -531,9 +612,8 @@ private class VideoDecoder(
         val annexB = MediaCodecSupport.toAnnexB(nalus)
         val config = lastConfig ?: return
         if (outputSurface == null) return
-        if (annexB.isEmpty()) { recover("invalid video access unit"); return }
+        if (annexB.isEmpty()) { softResync("invalid video access unit"); return }
         if (!referenceChain.accepts(annexB, config.codec)) {
-            requestKeyFrameIfDue()
             return
         }
         if (decoder == null) configureDecoder(config)
@@ -550,7 +630,11 @@ private class VideoDecoder(
             running = { running }, drain = { drainOutput(codec) },
             dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
         )
-        if (index < 0) { recover("video decoder input stalled"); return }
+        if (index < 0) {
+            // 恩智浦硬解建码/起播慢时输入缓冲可能暂时拿不到：不重建解码器，丢到下一个 IDR 即可。
+            softResync("video decoder input backpressure")
+            return
+        }
         @Suppress("DEPRECATION")
         val input = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             codec.getInputBuffer(index)
@@ -564,27 +648,20 @@ private class VideoDecoder(
             codec.queueInputBuffer(index, 0, annexB.size, System.nanoTime() / 1000, 0)
             referenceChain.onQueued()
         } else {
-            recover("video frame exceeded codec input capacity")
+            softResync("video frame exceeded codec input capacity")
             return
         }
         drainOutput(codec)
     }
 
+    /** 明确的解码器错误（异常/无效流）：释放重建时仍会从 lastConfig 自带的 CSD 重新配置，不用 flush。 */
     private fun recover(reason: String) {
-        Log.w(TAG, "Video recovery: $reason; waiting for keyframe")
+        Log.w(TAG, "Video recovery: $reason; releasing decoder and waiting for keyframe")
         stats.onRecovery()
         report("recovery: $reason; waiting for keyframe")
-        // Recreate with codec-specific data: flush can discard CSD before the first output.
         releaseDecoder()
         referenceChain.reset()
-        requestKeyFrameIfDue()
-    }
-
-    private fun requestKeyFrameIfDue() {
-        val now = System.nanoTime()
-        if (lastKeyFrameRequestNs != 0L && now - lastKeyFrameRequestNs < 1_000_000_000L) return
-        lastKeyFrameRequestNs = now
-        requestKeyFrame()
+        queue.discardFrames()
     }
 
     private fun drainOutput(codec: MediaCodec) {
@@ -597,7 +674,10 @@ private class VideoDecoder(
                 index >= 0 -> {
                     val render = outputSurface != null
                     codec.releaseOutputBuffer(index, render)
-                    if (render) stats.onRendered()
+                    if (render) {
+                        stats.onRendered()
+                        if (!watchdog.firstFrameRendered) watchdog.onFirstFrameRendered()
+                    }
                     if (render && !renderedFrameLogged) {
                         renderedFrameLogged = true
                         report("first frame rendered")
@@ -652,7 +732,6 @@ private class VideoDecoder(
         const val TAG = "xcertplay-usb"
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
-        const val MAX_FRAME_AGE_NS = 250_000_000L
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
 }

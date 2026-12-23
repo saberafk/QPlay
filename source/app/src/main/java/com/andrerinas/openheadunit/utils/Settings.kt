@@ -13,6 +13,7 @@ import com.andrerinas.openheadunit.decoder.DeviceMemoryProfile
 import com.andrerinas.openheadunit.aap.PlaybackFocusPolicy
 import com.andrerinas.openheadunit.aap.protocol.proto.Control
 import com.andrerinas.openheadunit.connection.UsbDeviceCompat
+import com.qplay.app.VideoCodecCapability
 
 /**
  * Default sunrise/sunset reference point: **成都市双流区** (30.5728 N, 103.9235 E).
@@ -663,8 +664,12 @@ class Settings(private val context: Context) {
         set(value) { prefs.edit().putInt("wifi-connection-mode", value).apply() }
 
     var videoCodec: String
-        get() = prefs.getString("video-codec", "Auto")!!
-        set(value) { prefs.edit().putString("video-codec", value).apply() }
+        get() = if (VideoCodecCapability.isH264Only(context)) "H.264"
+                else prefs.getString("video-codec", "Auto")!!
+        set(value) {
+            val effective = if (VideoCodecCapability.isH264Only(context)) "H.264" else value
+            prefs.edit().putString("video-codec", effective).apply()
+        }
 
     var fpsLimit: Int
         get() = prefs.getInt("fps-limit", 60)
@@ -870,8 +875,13 @@ class Settings(private val context: Context) {
 
     /** 投屏视频编码：true=H.265/HEVC（更省带宽），false=H.264。默认开，车机解码吃力可关。 */
     var castHevc: Boolean
-        get() = lowendPrefs.getBoolean("cast_hevc", com.qplay.app.DeviceProfiles.resolve(context).castHevcDefault)
-        set(value) { lowendPrefs.edit().putBoolean("cast_hevc", value).apply() }
+        get() = if (VideoCodecCapability.isH264Only(context)) false
+                else lowendPrefs.getBoolean("cast_hevc", com.qplay.app.DeviceProfiles.resolve(context).castHevcDefault)
+        set(value) {
+            lowendPrefs.edit()
+                .putBoolean("cast_hevc", if (VideoCodecCapability.isH264Only(context)) false else value)
+                .apply()
+        }
 
     /**
      * 投屏分辨率档：0 = 2K（默认，协商画布等比放大到长边 2560，手机端按更高分辨率编码、

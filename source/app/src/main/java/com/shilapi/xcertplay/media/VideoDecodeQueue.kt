@@ -21,9 +21,10 @@ internal class VideoReferenceChain {
     fun onQueued() { needsKeyFrame = false }
 }
 
-/** Limit latency and memory without ever dropping a reference frame silently. */
+/** Bound queued frames/bytes; overflow drops the rest of this GOP and waits for the next IDR (never tears down the decoder). */
 internal class VideoDecodeQueue(
-    // Wi-Fi delivers frames in bursts after a radio gap; the decoder's 250 ms age check bounds latency.
+    // Wi-Fi delivers frames in bursts after a radio gap; 60 frames / 8 MiB bounds memory and lets the
+    // worker drop back to the next keyframe instead of rebuilding a decoder that is still warming up.
     private val maxFrames: Int = 60,
     private val maxBytes: Int = 8 * 1024 * 1024,
 ) {

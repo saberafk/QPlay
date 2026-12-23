@@ -1,14 +1,44 @@
-# QPlay
+# QPlay · NXP i.MX H.264-only Fork
 
-[简体中文](README.md) · [Download](https://github.com/deku772/QPlay/releases) · [Issues](https://github.com/deku772/QPlay/issues)
+[简体中文](README.md) · [This fork](https://github.com/saberafk/QPlay) · [Upstream](https://github.com/deku772/QPlay) · [Issues](https://github.com/saberafk/QPlay/issues)
+
+> **Fork note:** This repository is a fork of [deku772/QPlay](https://github.com/deku772/QPlay) maintained by [saberafk](https://github.com/saberafk). It targets **NXP i.MX head units that only expose an H.264 hardware decoder**, fixing decoder creation, utilization and frame-piling issues across CarLink / CarLife / HiCar / CarPlay.
 
 **Mirror your phone onto the head unit — with a single app on the car side.**
 
 QPlay is an open-source projection receiver that runs on **Android head units**. It brings the phone's native car-connectivity — CarLink (ICCOA), CarLife, HiCar and CarPlay — to the car display. No phone-side installation, no replacement ecosystem, no browser runtime, no root. CarLife offers both USB wired and wireless transport; see below.
 
 - License: AGPL-3.0
-- Head unit: Android 7.0+, both ABIs (arm64-v8a / armeabi-v7a)
-- Current version: **0.8.12** (versionCode 124)
+- Head unit: Android 6.0+ fully supported (5.x installs with BLE discovery only); both ABIs (arm64-v8a / armeabi-v7a)
+- Current version: **0.9.5** (versionCode 144)
+
+---
+
+## Fork changes: NXP i.MX / H.264-only first-frame fixes
+
+The target head unit only provides an H.264 hardware decoder, and first-time decoder setup on i.MX8 takes about 4 seconds. The fixes follow a stable first-frame baseline:
+
+- **Keyframe nudging (lossless):** request a keyframe / refresh every **1.5s** unconditionally — regardless of frame flow, reset budget or decoder state.
+- **Hard reset (risky):** only when frames have arrived, a surface and decoder exist, the window has expired and budget remains: **8s** for the first window, **20s** afterwards, at most **3** attempts.
+- **Rebuild with CSD:** after releasing the decoder, re-`configure` with the saved SPS/PPS when the next IDR arrives instead of relying on `flush()`.
+- **No false teardown:** static frames, repeated SPS/PPS, input backpressure and oversized AUs no longer trigger decoder recreation.
+
+| Protocol | Changes |
+|----------|---------|
+| **CarLink (ICCOA)** | Force H.264 negotiation via `setSupportHevc(false)` and disable H.265 in settings. The decoder watchdog/queue inside the closed-source `icar-sdk.dex` is unchanged; existing surface rebind fallback remains. |
+| **CarLife** | Stall threshold raised to 8s; max 3 hard resets, budget cleared on output; reset only when frames are actually being fed; 1.5s `onKeyFrameNeeded` hook; queue overflow only re-enqueues IDR; NXP hardware codec preference and API < 29 compatibility in `CodecPicker`. |
+| **HiCar** | openhc `stallTimeoutMs` raised to 8000ms; max 3 hard resets, cleared on fresh output; H.264-only enumeration; fixed `RfcommClient.Events.onConnected()` signature mismatch with the mirrored openhc revision. |
+| **CarPlay** | New `FirstFrameWatchdog` + `KeyFrameRequester` (1.5s unconditional keyframe request, 8s/20s windows, 3 resets); removed frame-age / input-stall decoder teardown in favour of `softResync`; duplicate SPS/PPS no longer disarms the watchdog; explicit hardware H.264 decoder selection; reject HEVC when no hardware HEVC decoder exists. |
+
+**Known limits:** CarLife and HiCar have no protocol-level keyframe request message (hook only, peer periodic IDR is still required). CarLink decoder internals live in closed-source `icar-sdk.dex` and are not modified.
+
+**Build (JDK 17, `toolchainVersion=17`):**
+
+```bash
+cd source
+./gradlew assembleGithubDebug
+./gradlew :app:testGithubDebugUnitTest --tests 'com.shilapi.xcertplay.media.FirstFrameWatchdogTest'
+```
 
 ---
 

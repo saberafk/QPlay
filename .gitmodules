@@ -1,4 +1,4 @@
 [submodule "third_party/openhc"]
 	path = third_party/openhc
-	url = https://github.com/deku772/QPlay.git
-	branch = openhc-qplay
+	url = https://github.com/saberafk/QPlay.git
+	branch = openhc-qplay-nxp

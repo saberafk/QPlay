@@ -1859,10 +1859,22 @@ class HomeFragment : Fragment() {
         // castHevc 与分辨率同在 buildConfig/initSdk 阶段一次性读入，普通重连不会重建 config，
         // 所以切档后同分辨率一样拆 SDK 强置重量（reinitForResolution），下次连接按新编码重建。
         view.findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.cast_codec_tabs)?.let { tabs ->
-            tabs.check(if (app.settings.castHevc) R.id.cast_codec_h265 else R.id.cast_codec_h264)
+            val h264Only = com.qplay.app.VideoCodecCapability.isH264Only(requireContext())
+            tabs.check(if (!h264Only && app.settings.castHevc) R.id.cast_codec_h265 else R.id.cast_codec_h264)
+            if (h264Only) {
+                tabs.findViewById<View>(R.id.cast_codec_h265)?.let {
+                    it.isEnabled = false
+                    it.alpha = 0.4f
+                }
+            }
             tabs.addOnButtonCheckedListener { _, checkedId, isChecked ->
                 if (!isChecked) return@addOnButtonCheckedListener
                 val hevc = checkedId == R.id.cast_codec_h265
+                if (hevc && h264Only) {
+                    tabs.check(R.id.cast_codec_h264)
+                    Toast.makeText(requireContext(), "本机仅支持 H.264 解码", Toast.LENGTH_SHORT).show()
+                    return@addOnButtonCheckedListener
+                }
                 if (app.settings.castHevc == hevc) return@addOnButtonCheckedListener
                 app.settings.castHevc = hevc
                 AppLog.i("Home: 投屏视频编码 → ${if (hevc) "H.265/HEVC" else "H.264"}（下次连接生效）")

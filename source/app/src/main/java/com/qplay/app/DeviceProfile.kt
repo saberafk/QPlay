@@ -20,6 +20,14 @@ data class DeviceProfile(
     val castFpsDefault: Int = 60,
     /** 投屏编码默认：true=H.265/HEVC，false=H.264。 */
     val castHevcDefault: Boolean = true,
+    /**
+     * 本机视频解码器只支持 H.264（例如恩智浦 i.MX 车机）。
+     *
+     * <p>与 [castHevcDefault] 不同：这是硬件能力硬约束，优先级高于用户显式选择——
+     * 即使用户之前把编码切到 H.265，也会被强制回落到 H.264，避免把 HEVC 码流交给
+     * 没有 HEVC 硬解的 VPU 导致黑屏。
+     */
+    val forceH264Only: Boolean = false,
     /** CarLife 默认通道：true=USB 有线，false=无线。 */
     val carlifeWiredDefault: Boolean = true,
     /** CarLink 默认通道：true=USB 有线（无线承载不可用的老平台），false=无线。 */
@@ -90,7 +98,21 @@ object DeviceProfiles {
         resolutionNoUpscale = true,
     )
 
-    val ALL: List<DeviceProfile> = listOf(GENERIC, TS7, LEGACY44)
+    /**
+     * 恩智浦 NXP i.MX（如 i.MX8，VPU 仅 H.264 硬解）。
+     *
+     * <p>2026-12-23 用户确认：这类车机只支持 H.264 解码器。CarLink 默认 H.265 会协商出
+     * HEVC 码流，硬解不存在 → 黑屏 / 解码器建立失败。故强制 H.264（见 [forceH264Only]），
+     * 不论用户历史偏好是否选过 H.265。
+     */
+    val NXP_IMX = DeviceProfile(
+        id = "nxp_imx",
+        displayName = "恩智浦 NXP i.MX（仅 H.264 硬解）",
+        castHevcDefault = false,
+        forceH264Only = true,
+    )
+
+    val ALL: List<DeviceProfile> = listOf(GENERIC, TS7, LEGACY44, NXP_IMX)
 
     fun selectedId(ctx: Context): String =
         ctx.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -113,10 +135,24 @@ object DeviceProfiles {
         // Android 4.x（Dalvik）按系统版本一刀切，不认机型：这类车机型号千奇百怪，
         // 而「API < 20」本身就意味着无线承载大概率不完整（见 LEGACY44 注释）。
         if (Build.VERSION.SDK_INT < 20) return LEGACY44
-        val hay = ((Build.MODEL ?: "") + " " + (Build.MANUFACTURER ?: "") + " " +
-                (Build.FINGERPRINT ?: "") + " " + (Build.BOARD ?: "")).lowercase()
+        val hay = deviceHay()
         if (hay.contains("sc7731e") || hay.contains("sp7731e") || hay.contains("ts7")) return TS7
+        if (hay.contains("nxp") || hay.contains("imx") || hay.contains("i.mx") ||
+            hay.contains("fsl") || hay.contains("freescale")) return NXP_IMX
         return null
+    }
+
+    private fun deviceHay(): String = ((Build.MODEL ?: "") + " " + (Build.MANUFACTURER ?: "") + " " +
+            (Build.FINGERPRINT ?: "") + " " + (Build.BOARD ?: "") + " " +
+            (Build.HARDWARE ?: "") + " " + (Build.DEVICE ?: "") + " " +
+            (Build.PRODUCT ?: "")).lowercase()
+
+    /** 是否恩智浦/飞思卡尔 i.MX 平台（即使手动选了别的 profile，也强制按 H.264-only 能力处理）。 */
+    @JvmStatic
+    fun isNxpHardware(): Boolean {
+        val hay = deviceHay()
+        return hay.contains("nxp") || hay.contains("imx") || hay.contains("i.mx") ||
+            hay.contains("fsl") || hay.contains("freescale")
     }
 
     /** 设置页条目当前值文案。 */

@@ -32,6 +32,13 @@ The target head unit only provides an H.264 hardware decoder, and first-time dec
 
 **Known limits:** CarLife and HiCar have no protocol-level keyframe request message (hook only, peer periodic IDR is still required). CarLink decoder internals live in closed-source `icar-sdk.dex` and are not modified.
 
+**Android 8.1 (API 27) compatibility fixes:**
+
+- **Wi-Fi P2P:** removed the hard dependency on API 29 `WifiP2pGroup.getFrequency()`, with reflection fallbacks for older ROMs; unknown frequency no longer blocks startup or throws `NoSuchMethodError`.
+- **Location service:** `GpsLocationService` now runs as a foreground service (`foregroundServiceType=location`), avoiding Android 8.1 background `startService` limits and process reclamation.
+- **Implicit broadcasts:** `RemoteControlReceiver` / `CarKeyReceiver` custom key actions are registered dynamically on API 26+; Wi-Fi auto-start falls back to `configuredNetworks` when SSID is redacted; Direct Boot Bluetooth auto-start events are stored in device-protected storage and resumed after `USER_UNLOCKED`.
+- **Cleanup and tuning:** removed 0.9.1 `/sdcard/QPlayBoot` debug leftovers and unused notification/connection helpers; Android 8+ audio tracks enable `PERFORMANCE_MODE_LOW_LATENCY`.
+
 **Build (JDK 17, `toolchainVersion=17`):**
 
 ```bash

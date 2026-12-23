@@ -2208,7 +2208,9 @@ public class IccoaManager {
     private void startLocationFeed() {
         if (locationFeedRunning) return;
         try {
-            appCtx.startService(com.andrerinas.openheadunit.location.GpsLocationService.Companion.intent(appCtx));
+            android.content.Intent gpsIntent =
+                    com.andrerinas.openheadunit.location.GpsLocationService.Companion.intent(appCtx);
+            androidx.core.content.ContextCompat.startForegroundService(appCtx, gpsIntent);
             locationFeedRunning = true;
             // 权限与定位开关在这里也记一份：startService 是异步的，等 GpsLocation 自己报
             // 「granted=false」要等几百毫秒，而报表里最先被看到的往往是这一行。两者都写，

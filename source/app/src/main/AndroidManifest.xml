@@ -104,6 +104,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- ================================================================================
@@ -319,7 +320,10 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:stopWithTask="false" />
-        <service android:name=".location.GpsLocationService" />
+        <service
+            android:name=".location.GpsLocationService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
         <!-- 半透明悬浮球：前台服务保证 TYPE_APPLICATION_OVERLAY 在车载 ROM 上稳定 -->
         <service

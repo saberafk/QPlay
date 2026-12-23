@@ -27,6 +27,12 @@ class BootCompleteReceiver : BroadcastReceiver() {
             return
         }
 
+        // 锁定启动期间匹配到的蓝牙自启先暂存，解锁后在这里补拉（即使其它自启开关都没开）。
+        if (AutoStartReceiver.resumePending(context)) {
+            AppLog.i("BootCompleteReceiver: 已补拉锁定期间暂存的蓝牙自启 (trigger=$action)")
+            return
+        }
+
         val bootEnabled = Settings.isAutoStartOnBootEnabled(context)
         val screenOnEnabled = Settings.isAutoStartOnScreenOnEnabled(context)
         val usbEnabled = Settings.isAutoStartOnUsbEnabled(context)

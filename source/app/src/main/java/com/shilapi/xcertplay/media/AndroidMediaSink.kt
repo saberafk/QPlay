@@ -995,6 +995,13 @@ private class AudioRenderer(
                     )
                     .setBufferSizeInBytes(bufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            // API 26+ 低延迟通路：减少投屏音频先到扬声器的调度缓冲；
+                            // ROM 不支持时 Builder 失败会走下面的旧构造回退。
+                            setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        }
+                    }
                     .build()
             },
             isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },

@@ -207,8 +207,10 @@ class WifiP2pGroupManager(
                 ensureStartActiveLocked(attempt)
                 created = true
                 startAttempt = null
-                pendingSuccess = {
-                    configurationMemory.remember(creation, requireNotNull(group.frequencyMHz), stationFrequency)
+                pendingSuccess = group.frequencyMHz?.let { actualMHz ->
+                    {
+                        configurationMemory.remember(creation, actualMHz, stationFrequency)
+                    }
                 }
             }
             return group
@@ -332,7 +334,6 @@ class WifiP2pGroupManager(
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.Q)
     private fun awaitUsableGroup(
         attempt: StartAttempt,
         channel: WifiP2pManager.Channel,
@@ -368,22 +369,25 @@ class WifiP2pGroupManager(
             val passphrase = group.passphrase?.takeIf { it.isNotBlank() }
                 ?: credentials?.passphrase
             val interfaceName = group.getInterface()?.takeIf { it.isNotBlank() }
-            val frequencyMHz = group.frequency
-            val channelNumber = wifiFrequencyMhzToChannel(frequencyMHz)
+            val frequencyMHz = readGroupFrequencyMHz(group)
+            val channelNumber = frequencyMHz?.let(::wifiFrequencyMhzToChannel) ?: 0
             if (
                 networkName == null || passphrase == null ||
-                interfaceName == null ||
-                frequencyMHz <= 0 ||
-                channelNumber == null
+                interfaceName == null
             ) {
-                lastReason = "incomplete group details frequencyMHz=$frequencyMHz"
+                lastReason = "incomplete group details frequencyMHz=${frequencyMHz ?: "unknown"}"
                 continue
             }
-            val band = when {
-                is5Ghz(frequencyMHz) -> "5 GHz"
-                frequencyMHz in 2412..2484 -> "2.4 GHz"
-                else -> throw IOException("Wi-Fi P2P returned an unsupported band at ${frequencyMHz}MHz")
-            }
+            // Android 8.1 (API 27) does not expose WifiP2pGroup#getFrequency(); when the
+            // firmware also hides mFrequency, keep the group usable with an unknown channel
+            // instead of failing the whole CarPlay wireless startup.
+            val band = frequencyMHz?.let { mhz ->
+                when {
+                    is5Ghz(mhz) -> "5 GHz"
+                    mhz in 2412..2484 -> "2.4 GHz"
+                    else -> null
+                }
+            } ?: "Auto"
 
             val hostAddress = awaitInterfaceAddress(attempt, interfaceName, deadlineNanos)
                 ?: requestConnectionAddress(
@@ -510,9 +514,19 @@ class WifiP2pGroupManager(
         val wifi = appContext.getSystemService(WifiManager::class.java)
         val fiveGhzSupported = runCatching { wifi?.is5GHzBandSupported }.getOrNull()
         val wifiEnabled = runCatching { wifi?.isWifiEnabled }.getOrNull()
-        val locationEnabled = runCatching {
-            appContext.getSystemService(LocationManager::class.java)?.isLocationEnabled
-        }.getOrNull()
+        val locationEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                appContext.getSystemService(LocationManager::class.java)?.isLocationEnabled
+            }.getOrNull()
+        } else {
+            runCatching {
+                Settings.Secure.getInt(
+                    appContext.contentResolver,
+                    Settings.Secure.LOCATION_MODE,
+                    Settings.Secure.LOCATION_MODE_OFF,
+                ) != Settings.Secure.LOCATION_MODE_OFF
+            }.getOrNull()
+        }
         val required = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
             else Manifest.permission.ACCESS_FINE_LOCATION
         val granted = appContext.checkSelfPermission(required) == PackageManager.PERMISSION_GRANTED
@@ -549,6 +563,32 @@ class WifiP2pGroupManager(
         NetworkInterface.getByName(interfaceName)
     } catch (_: SocketException) {
         null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readGroupFrequencyMHz(group: WifiP2pGroup): Int? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { group.frequency }.getOrNull()?.takeIf { it > 0 }?.let { return it }
+        }
+        // WifiP2pGroup.getFrequency() was added as public API in Android 10. Some Android 8.1
+        // vendor builds still carry the hidden getter or mFrequency field; probe them without
+        // linking the method at class verification time.
+        runCatching {
+            group.javaClass.getMethod("getFrequency").invoke(group) as? Int
+        }.getOrNull()?.takeIf { it > 0 }?.let { return it }
+        runCatching {
+            val field = group.javaClass.getDeclaredField("mFrequency")
+            field.isAccessible = true
+            field.get(group) as? Int
+        }.getOrNull()?.takeIf { it > 0 }?.let { return it }
+        // Last resort: the framework's connection info occasionally reports the frequency
+        // of the active P2P interface. Only trust it when the SSID matches this group.
+        return runCatching {
+            val info = appContext.getSystemService(WifiManager::class.java)?.connectionInfo
+                ?: return@runCatching null
+            val ssid = info.ssid?.removeSurrounding("\"")
+            if (ssid == group.networkName) info.frequency.takeIf { it > 0 } else null
+        }.getOrNull()
     }
 
     private fun groupSecurity(group: WifiP2pGroup): Iap2WirelessSecurity {

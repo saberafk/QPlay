@@ -159,18 +159,6 @@ public class ConnectClient {
         }
     }
 
-    private void startConnectService() {
-        LogUtil.d(TAG, "start ConnectService");
-        Intent startIntent = new Intent(mContext, ConnectService.class);
-        mContext.startService(startIntent);
-    }
-
-    private void stopConnectService() {
-        LogUtil.d(TAG, "stop ConnectService");
-        Intent stopIntent = new Intent(mContext, ConnectService.class);
-        mContext.stopService(stopIntent);
-    }
-
     private void bindConnectService() {
         LogUtil.d(TAG, "bind ConnectService");
         Intent bindIntent = new Intent(mContext, ConnectService.class);

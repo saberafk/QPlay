@@ -21,6 +21,7 @@ import com.andrerinas.openheadunit.utils.ProjectionVisibility
 import com.andrerinas.openheadunit.utils.Settings
 import android.os.SystemClock
 import android.os.Build
+import android.os.UserManager
 
 class WifiAutoStartReceiver : BroadcastReceiver() {
 
@@ -41,6 +42,15 @@ class WifiAutoStartReceiver : BroadcastReceiver() {
 
     companion object {
         fun checkAndStart(context: Context) {
+            // 锁定启动阶段先不碰 App.provide / credential storage；解锁后 USER_UNLOCKED 会
+            // 拉起 AapService 并再次执行 checkAndStart。
+            val userManager = context.getSystemService(Context.USER_SERVICE) as? UserManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                userManager?.isUserUnlocked == false
+            ) {
+                AppLog.d("WifiAutoStartReceiver: Device locked, deferring WiFi auto-start check.")
+                return
+            }
             // Read settings from device-protected storage for maximum reliability
             if (!Settings.isAutoStartOnWifiEnabled(context)) return
             val targetSsid = Settings.getAutoStartWifiSsid(context).removeSurrounding("\"")
@@ -49,10 +59,12 @@ class WifiAutoStartReceiver : BroadcastReceiver() {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             val wifiInfo: WifiInfo? = wifiManager.connectionInfo
             
-            val currentSsid = wifiInfo?.ssid?.removeSurrounding("\"")
-            
+            val currentSsid = resolveCurrentSsid(wifiManager, wifiInfo)
             if (currentSsid == null || currentSsid == "<unknown ssid>") {
-                AppLog.d("WifiAutoStartReceiver: No valid SSID connected yet.")
+                // Android 8.1 在系统定位关闭时会把 SSID 脱敏为 <unknown ssid>，即使已授予
+                // 定位权限。configuredNetworks 按 networkId 匹配是兜底；两条路都拿不到时
+                // 只能记录明确诊断，避免静默失效。
+                AppLog.w("WifiAutoStartReceiver: 无法读取当前 SSID（Android 8.1 需定位权限且系统定位开启）")
                 return
             }
 
@@ -128,6 +140,23 @@ class WifiAutoStartReceiver : BroadcastReceiver() {
                 notificationManager.notify(99, notification)
                 AppLog.i("WifiAutoStartReceiver: Triggered FullScreenIntent notification.")
             }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun resolveCurrentSsid(wifiManager: WifiManager, wifiInfo: WifiInfo?): String? {
+            val direct = wifiInfo?.ssid?.removeSurrounding("\"")
+            if (!direct.isNullOrBlank() && direct != "<unknown ssid>") return direct
+            val networkId = wifiInfo?.networkId ?: -1
+            if (networkId < 0) return null
+            return runCatching {
+                wifiManager.configuredNetworks
+                    ?.firstOrNull { it.networkId == networkId }
+                    ?.SSID
+                    ?.removeSurrounding("\"")
+                    ?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
+            }.onFailure {
+                AppLog.d("WifiAutoStartReceiver: configuredNetworks fallback failed: ${it.message}")
+            }.getOrNull()
         }
     }
 }

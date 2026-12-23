@@ -10,6 +10,18 @@ import com.andrerinas.openheadunit.utils.AppLog
 
 class RemoteControlReceiver : BroadcastReceiver() {
 
+    companion object {
+        /** Android 8+ 静态注册收不到这些隐式自定义广播，需由进程内动态接收器兜底。 */
+        val ACTIONS = arrayOf(
+            "com.android.music.musicservicecommand",
+            "com.android.music.playstatechanged",
+            "com.android.music.metachanged",
+            "com.android.music.playbackcomplete",
+            "com.android.music.queuechanged",
+            "com.syu.ms.action.external_command",
+        )
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         AppLog.i("RemoteControlReceiver received: $action")

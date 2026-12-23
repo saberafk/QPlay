@@ -1344,6 +1344,7 @@ class Settings(private val context: Context) {
 
         private const val KEY_BOOT_LOOP_STRIKES = "boot-loop-strikes"
         private const val KEY_WIRELESS_PAUSED_BY_BOOT_LOOP = "wireless-paused-by-boot-loop"
+        private const val KEY_PENDING_BT_AUTO_START = "pending-bt-auto-start"
 
         /**
          * The device-protected store, which is readable at LOCKED_BOOT_COMPLETED — before the user
@@ -1403,6 +1404,28 @@ class Settings(private val context: Context) {
             AppLog.i("Settings: Clearing the boot-loop guard — the app was opened by hand.")
             setBootLoopStrikes(context, 0)
             setWirelessPausedByBootLoop(context, false)
+        }
+
+        /**
+         * Direct Boot 解锁前的蓝牙连接事件先落设备保护存储，等 USER_UNLOCKED 后再补拉。
+         * 用 commit 确保接收器返回前已落盘，避免锁定启动阶段进程被回收导致事件丢失。
+         */
+        fun setPendingBtAutoStart(context: Context, pending: Boolean) {
+            try {
+                bootPrefs(context).edit().putBoolean(KEY_PENDING_BT_AUTO_START, pending).commit()
+            } catch (e: Exception) {
+                AppLog.d("Settings: Could not store pending BT auto-start: ${e.message}")
+            }
+        }
+
+        fun consumePendingBtAutoStart(context: Context): Boolean = try {
+            val prefs = bootPrefs(context)
+            val pending = prefs.getBoolean(KEY_PENDING_BT_AUTO_START, false)
+            if (pending) prefs.edit().putBoolean(KEY_PENDING_BT_AUTO_START, false).commit()
+            pending
+        } catch (e: Exception) {
+            AppLog.d("Settings: Could not read pending BT auto-start: ${e.message}")
+            false
         }
 
         private const val KEY_AUTO_START_ON_SCREEN_ON = "auto-start-on-screen-on"

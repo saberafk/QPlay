@@ -44,6 +44,13 @@ QPlay 是一个运行在 **Android 车机端**的开源投屏接收器：把 Car
 - CarLife、HiCar 协议没有「请求关键帧」控制消息，目前保留 `onKeyFrameNeeded` 钩子，关键帧仍依赖手机端周期 IDR。
 - CarLink 的 `VideoPlayerV2` / `VideoQueueManager` 位于闭源 `icar-sdk.dex` 中，无法直接修改其内部看门狗或队列；若实车确认手机仍下发 `video/hevc`，需要进一步对 dex 做字节码补丁。
 
+### Android 8.1（API 27）兼容性修复
+
+- **Wi-Fi P2P**：移除对 API 29 `WifiP2pGroup.getFrequency()` 的直接依赖，旧 ROM 通过反射回退；频率不可用时以未知信道继续启动，不再抛 `NoSuchMethodError` 或卡在频率校验。
+- **定位服务**：`GpsLocationService` 改为前台服务（`foregroundServiceType=location`），规避 Android 8.1 后台 `startService` 限制和切后台回收。
+- **隐式广播**：API 26+ 动态注册 `RemoteControlReceiver` / `CarKeyReceiver` 自定义车机按键广播；Wi-Fi 自启增加 SSID 脱敏时的 `configuredNetworks` 兜底；蓝牙 Direct Boot 事件暂存到设备保护存储，解锁后由 `USER_UNLOCKED` 补拉。
+- **清理与优化**：移除 0.9.1 `/sdcard/QPlayBoot` 调试残留和未使用的通知/连接方法；Android 8+ 音频轨启用 `PERFORMANCE_MODE_LOW_LATENCY`。
+
 ### 本 Fork 的构建与验证
 
 需要 **JDK 17**（`source/gradle/gradle-daemon-jvm.properties` 中 `toolchainVersion=17`；JDK 21 亦可）与 Android SDK：

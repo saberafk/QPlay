@@ -1,6 +1,5 @@
 package com.andrerinas.openheadunit.aap
 
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -435,20 +434,5 @@ val actionText = state?.stepsList?.firstOrNull()?.maneuver?.type?.let { maneuver
     companion object {
         const val NAV_CHANNEL_ID = "headunit_navigation"
         private const val NAV_NOTIFICATION_ID = 2
-
-        fun createNotificationChannel(context: Context) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
-                    NAV_CHANNEL_ID,
-                    context.getString(R.string.nav_notification_channel_name),
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = context.getString(R.string.nav_notification_channel_description)
-                    setShowBadge(false)
-                }
-                (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .createNotificationChannel(channel)
-            }
-        }
     }
 }

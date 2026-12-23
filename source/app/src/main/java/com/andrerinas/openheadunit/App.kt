@@ -4,6 +4,8 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.UserManager
@@ -11,12 +13,13 @@ import android.os.Build
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.multidex.MultiDex
+import com.andrerinas.openheadunit.connection.CarKeyReceiver
+import com.andrerinas.openheadunit.app.RemoteControlReceiver
 import com.andrerinas.openheadunit.utils.AppLog
 import com.andrerinas.openheadunit.utils.AppThemeManager
 import com.andrerinas.openheadunit.utils.Settings
 import com.qplay.app.update.UpdateChecker
 import android.os.SystemClock
-import java.io.File
 
 class App : com.qplay.hicar.HiCarApp() {
 
@@ -27,12 +30,6 @@ class App : com.qplay.hicar.HiCarApp() {
     override fun attachBaseContext(base: Context?) {
         super.attachBaseContext(base)
         MultiDex.install(this)
-        // 4.4 无 adb 自诊断（0.9.1 临时）：每步写标记到 /sdcard/QPlayBoot/，
-        // 文件管理器看最后走到哪步就死。诊断完移除。
-        runCatching {
-            java.io.File("/sdcard/QPlayBoot").mkdirs()
-            java.io.File("/sdcard/QPlayBoot/0-multidex.txt").writeText("ok")
-        }
         // 崩溃收集器尽量早装：覆盖整个 Application 初始化期的 Java 崩溃，
         // 让 4.4「打开就闪退」也能弹出可截图的报告页（dex/原生层死亡仍接不住，靠标记漏斗）。
         runCatching { com.qplay.app.CrashCollector.install(this) }
@@ -40,7 +37,6 @@ class App : com.qplay.hicar.HiCarApp() {
 
     override fun onCreate() {
         super.onCreate()
-        bootMark("1-app-oncreate")
         instance = this
 
         // 0.3.8：崩溃报告页跑在 :crash 独立进程。该进程只加载 Application 类，
@@ -50,7 +46,6 @@ class App : com.qplay.hicar.HiCarApp() {
         // 0.3.7：崩溃兜底。必须在任何可能抛异常的启动代码之前装好，
         // 这样老车机「打开就闪退」时堆栈能落盘（外部 files/crash/），事后可取。
         com.qplay.app.CrashCollector.install(this)
-        bootMark("2-crashcollector")
 
         // 0.3.8：连续崩溃（60s 内 >=2 次）→ 安全模式。
         // 跳过所有「非启动必需」的初始化，保证 App 至少能打开、能截图反馈。
@@ -72,7 +67,6 @@ class App : com.qplay.hicar.HiCarApp() {
         if (isUserUnlocked()) {
             val settings = Settings(this) // Create a Settings instance
             AppLog.init(settings, this) // Initialize AppLog with settings for conditional logging
-            bootMark("3-settings")
 
             // Sync auto-start settings to device-protected storage so that
             // BootCompleteReceiver and AutoStartReceiver can read them during
@@ -135,6 +129,15 @@ class App : com.qplay.hicar.HiCarApp() {
             AppLog.w("广播注册异常（忽略）: $t")
         }
 
+        // Android 8.0+ 禁止静态注册接收大多数隐式广播；方向盘/车机按键的自定义 action
+        // 在清单里注册会静默失效，这里在进程存活期间动态兜底。标准 MEDIA_BUTTON 交给
+        // 激活的 MediaSession/清单接收器处理，避免重复投递。
+        try {
+            registerDynamicKeyReceivers()
+        } catch (t: Throwable) {
+            AppLog.w("按键动态广播注册异常（忽略）: $t")
+        }
+
         // 在线更新：冷启动后台延迟检测（避开启动关键路径）。0.7.14 起默认开启：
         // 每天静默检测一次（Gitee 源），发现新版本只亮设置页红点，不弹窗不下载；
         // 检测失败不重试（第二天再试）。总开关 miauto_update_check 置 "0" 才关。
@@ -156,15 +159,32 @@ class App : com.qplay.hicar.HiCarApp() {
         }, 5_000L)
     }
 
-    /** 单项同步失败不影响启动；异常写 AppLog，同时落盘崩溃报告由 CrashCollector 兜底。 */
-    /** 4.4 无 adb 自诊断（0.9.1 临时）：启动漏斗标记。诊断完移除。 */
-    private fun bootMark(step: String) {
-        runCatching {
-            java.io.File("/sdcard/QPlayBoot").mkdirs()
-            java.io.File("/sdcard/QPlayBoot/$step.txt").writeText("ok")
+    private fun registerDynamicKeyReceivers() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val remoteFilter = IntentFilter().apply {
+            RemoteControlReceiver.ACTIONS.forEach(::addAction)
         }
+        ContextCompat.registerReceiver(
+            this,
+            RemoteControlReceiver(),
+            remoteFilter,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        val keyFilter = IntentFilter().apply {
+            CarKeyReceiver.ACTIONS
+                .filterNot { it == Intent.ACTION_MEDIA_BUTTON }
+                .forEach(::addAction)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            CarKeyReceiver(),
+            keyFilter,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        AppLog.i("Registered dynamic key receivers remote=${remoteFilter.countActions()} key=${keyFilter.countActions()}")
     }
 
+    /** 单项同步失败不影响启动；异常写 AppLog，同时落盘崩溃报告由 CrashCollector 兜底。 */
     private fun syncSafely(label: String, block: () -> Unit) {
         try {
             block()
